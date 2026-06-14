@@ -2,76 +2,74 @@ package osv
 
 import (
 	"context"
-	"net/url"
+	"fmt"
 	"strings"
 
 	"github.com/tamnd/any-cli/kit"
 	"github.com/tamnd/any-cli/kit/errs"
 )
 
-// domain.go exposes osv as a kit Domain: a driver that a multi-domain
-// host (ant) enables with a single blank import,
+// domain.go exposes the OSV (Open Source Vulnerabilities) API as a kit Domain
+// so a multi-domain host (ant) can blank-import it, and the standalone osv binary
+// shares the same ops.
 //
 //	import _ "github.com/tamnd/osv-cli/osv"
-//
-// exactly as a database/sql program enables a driver with `import _
-// "github.com/lib/pq"`. The init below registers it; the host then dereferences
-// osv:// URIs by routing to the operations Register installs. The same
-// Domain also builds the standalone osv binary (see cli.NewApp), so the
-// binary and a host share one source of truth.
-//
-// This is the scaffold's starting point: one resource type, "page", served by a
-// resolver op and a list op. Add your real types here as you model the site.
 func init() { kit.Register(Domain{}) }
 
-// Domain is the osv driver. It carries no state; the per-run client is
-// built by the factory Register hands kit.
+// Domain is the OSV driver. It carries no state; the per-run client is
+// built by newClient.
 type Domain struct{}
 
-// Info describes the scheme, the hostnames a pasted link is matched against, and
-// the identity reused for the binary's help and version.
+// Info describes the scheme, hostnames matched from pasted links, and the
+// identity used for the binary's help and version.
 func (Domain) Info() kit.DomainInfo {
 	return kit.DomainInfo{
 		Scheme: "osv",
 		Hosts:  []string{Host},
 		Identity: kit.Identity{
 			Binary: "osv",
-			Short:  "A command line for osv.",
-			Long: `A command line for osv.
-
-osv reads public osv data over plain HTTPS, shapes it into
-clean records, and prints output that pipes into the rest of your tools. No API
-key, nothing to run alongside it.`,
-			Site: Host,
+			Short:  "Query the Google OSV open source vulnerability database.",
+			Long: `osv reads public vulnerability data from the Google OSV API,
+shapes it into clean records, and prints output that pipes into the rest of your
+tools. No API key required.`,
+			Site: SiteURL,
 			Repo: "https://github.com/tamnd/osv-cli",
 		},
 	}
 }
 
-// Register installs the client factory and every operation onto app. A resolver
-// op (Single) names its own record type and answers `ant get`; a List op
-// enumerates a parent resource's members and answers `ant ls`.
+// Register installs the client factory and every operation onto app.
 func (Domain) Register(app *kit.App) {
 	app.SetClient(newClient)
 
-	// Resolver op: one record per id, the home of `osv page` and
-	// `ant get osv://page/<id>`.
-	kit.Handle(app, kit.OpMeta{Name: "page", Group: "read", Single: true,
-		Summary: "Fetch a page by path or URL", URIType: "page", Resolver: true,
-		Args: []kit.Arg{{Name: "ref", Help: "page path or URL"}}}, getPage)
+	// query: vulnerabilities for a package (and optional version)
+	kit.Handle(app, kit.OpMeta{
+		Name:    "query",
+		Group:   "read",
+		List:    true,
+		Summary: "Query vulnerabilities for a package",
+		URIType: "vuln",
+		Args: []kit.Arg{
+			{Name: "name", Help: "package name"},
+			{Name: "version", Help: "package version (optional, omit for all versions)", Optional: true},
+		},
+	}, queryVulns)
 
-	// List op: members of a page, the home of `osv links` and `ant ls`.
-	// It emits page stubs, so every listed member is itself an addressable
-	// osv://page/ URI a host can follow.
-	kit.Handle(app, kit.OpMeta{Name: "links", Group: "read", List: true,
-		Summary: "List the pages a page links to", URIType: "page",
-		Args: []kit.Arg{{Name: "ref", Help: "page path or URL"}}}, listLinks)
+	// vuln: get a single vulnerability by ID
+	kit.Handle(app, kit.OpMeta{
+		Name:     "vuln",
+		Group:    "read",
+		Single:   true,
+		Summary:  "Fetch a vulnerability by ID (GHSA-xxx or CVE-xxx)",
+		URIType:  "vuln",
+		Resolver: true,
+		Args:     []kit.Arg{{Name: "id", Help: "vulnerability ID (GHSA-xxx or CVE-xxx)"}},
+	}, getVuln)
 }
 
-// newClient builds the client from the host-resolved config, so a host and the
-// standalone binary pace and identify themselves the same way.
+// newClient builds the client from the host-resolved config.
 func newClient(_ context.Context, cfg kit.Config) (any, error) {
-	c := NewClient()
+	c := DefaultConfig()
 	if cfg.UserAgent != "" {
 		c.UserAgent = cfg.UserAgent
 	}
@@ -82,92 +80,115 @@ func newClient(_ context.Context, cfg kit.Config) (any, error) {
 		c.Retries = cfg.Retries
 	}
 	if cfg.Timeout > 0 {
-		c.HTTP.Timeout = cfg.Timeout
+		c.Timeout = cfg.Timeout
 	}
-	return c, nil
+	return NewClient(c), nil
 }
 
-// --- inputs ---
-//
-// Each handler takes a typed input struct. kit fills the fields from the tags:
-// kit:"arg" is a positional argument, kit:"flag,inherit" binds the framework's
-// shared flag of the same name, and kit:"inject" receives the client newClient
-// builds.
+// --- input structs ---
 
-type pageRef struct {
-	Ref    string  `kit:"arg" help:"page path or URL"`
-	Client *Client `kit:"inject"`
+type queryInput struct {
+	Name      string  `kit:"arg"          help:"package name"`
+	Version   string  `kit:"arg"          help:"package version (optional, omit for all versions)"`
+	Ecosystem string  `kit:"flag"         help:"ecosystem: PyPI, npm, Go, Maven, NuGet, RubyGems, crates.io (default: PyPI)"`
+	Limit     int     `kit:"flag,inherit" help:"max results"`
+	Client    *Client `kit:"inject"`
 }
 
-type listRef struct {
-	Ref    string  `kit:"arg" help:"page path or URL"`
-	Limit  int     `kit:"flag,inherit" help:"max results"`
+type vulnInput struct {
+	ID     string  `kit:"arg"    help:"vulnerability ID (GHSA-xxx or CVE-xxx)"`
 	Client *Client `kit:"inject"`
 }
 
 // --- handlers ---
 
-func getPage(ctx context.Context, in pageRef, emit func(*Page) error) error {
-	p, err := in.Client.GetPage(ctx, pagePath(in.Ref))
+func queryVulns(ctx context.Context, in queryInput, emit func(*Vuln) error) error {
+	eco := in.Ecosystem
+	if eco == "" {
+		eco = "PyPI"
+	}
+	vulns, err := in.Client.Query(ctx, eco, in.Name, in.Version, in.Limit)
 	if err != nil {
 		return mapErr(err)
 	}
-	return emit(p)
-}
-
-func listLinks(ctx context.Context, in listRef, emit func(*Page) error) error {
-	pages, err := in.Client.PageLinks(ctx, pagePath(in.Ref), in.Limit)
-	if err != nil {
-		return mapErr(err)
-	}
-	for _, p := range pages {
-		if err := emit(p); err != nil {
+	for i := range vulns {
+		if err := emit(&vulns[i]); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// --- Resolver: the URI-native string functions, pure and network-free ---
-
-// Classify turns any accepted input — a bare path or a full osv.com URL —
-// into the canonical (type, id), so `ant resolve` and `ant url` touch no network.
-func (Domain) Classify(input string) (uriType, id string, err error) {
-	id = pagePath(input)
-	if id == "" {
-		return "", "", errs.Usage("unrecognized osv reference: %q", input)
+func getVuln(ctx context.Context, in vulnInput, emit func(*Vuln) error) error {
+	v, err := in.Client.GetVuln(ctx, in.ID)
+	if err != nil {
+		return mapErr(err)
 	}
-	return "page", id, nil
+	return emit(v)
 }
 
-// Locate is the inverse: the live https URL for a (type, id).
-func (Domain) Locate(uriType, id string) (string, error) {
-	if uriType != "page" {
-		return "", errs.Usage("osv has no resource type %q", uriType)
+// --- Resolver: pure string functions, no network ---
+
+// Classify turns a vulnerability ID or OSV URL into (type, id).
+func (Domain) Classify(input string) (uriType, id string, err error) {
+	input = strings.TrimSpace(input)
+	upper := strings.ToUpper(input)
+	// bare GHSA, CVE, or OSV IDs
+	if strings.HasPrefix(upper, "GHSA-") || strings.HasPrefix(upper, "CVE-") || strings.HasPrefix(upper, "OSV-") {
+		return "vuln", input, nil
 	}
-	return BaseURL + "/" + strings.Trim(id, "/"), nil
+	// osv.dev vulnerability URLs
+	if strings.Contains(input, "osv.dev/vulnerability/") {
+		parts := strings.Split(input, "/")
+		for i := len(parts) - 1; i >= 0; i-- {
+			p := parts[i]
+			u := strings.ToUpper(p)
+			if strings.HasPrefix(u, "GHSA-") || strings.HasPrefix(u, "CVE-") || strings.HasPrefix(u, "OSV-") {
+				return "vuln", p, nil
+			}
+		}
+	}
+	// package reference: "PyPI:numpy"
+	if strings.Contains(input, ":") {
+		return "package", input, nil
+	}
+	// bare name: treat as a query
+	if input != "" {
+		return "query", input, nil
+	}
+	return "", "", errs.Usage("unrecognized OSV reference: %q", input)
+}
+
+// Locate returns the canonical OSV web URL for a (type, id).
+func (Domain) Locate(uriType, id string) (string, error) {
+	switch uriType {
+	case "vuln":
+		return SiteURL + "/vulnerability/" + id, nil
+	case "query":
+		return SiteURL + "/list?q=" + urlEscape(id), nil
+	case "package":
+		return SiteURL + "/list?q=" + urlEscape(id), nil
+	}
+	return "", errs.Usage("osv has no resource type %q", uriType)
 }
 
 // --- helpers ---
 
-// pagePath turns any accepted input into the canonical page id: the path of a
-// full URL on this host, or a bare path with its slashes trimmed.
-func pagePath(input string) string {
-	input = strings.TrimSpace(input)
-	if u, err := url.Parse(input); err == nil && (u.Scheme == "http" || u.Scheme == "https") {
-		return strings.Trim(u.Path, "/")
+func urlEscape(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9',
+			r == '-', r == '_', r == '.', r == '~':
+			b.WriteRune(r)
+		default:
+			b.WriteString("%" + fmt.Sprintf("%02X", r))
+		}
 	}
-	return strings.Trim(input, "/")
+	return b.String()
 }
 
-// mapErr converts a library error into the kit error kind that carries the right
-// exit code, so a host renders the same outcomes the standalone binary does. As
-// you add sentinel errors to the library, map them here, for example:
-//
-//	case errors.Is(err, ErrNotFound):
-//		return errs.NotFound("%s", err.Error())
-//	case errors.Is(err, ErrRateLimited):
-//		return errs.RateLimited("%s", err.Error())
+// mapErr converts library errors to kit error kinds with the right exit codes.
 func mapErr(err error) error {
 	return err
 }
